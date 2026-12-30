@@ -741,6 +741,7 @@ void fetchCalendar() {
   size_t lastReportedKB = 0;
   uint64_t dlHash = 14695981039346656037ULL;
   int contentLen = http.getSize(); // >0 if Content-Length sent, -1 if chunked
+  bool isChunked = (contentLen < 0);
   size_t expectedBytes = (contentLen > 0) ? (size_t)contentLen
                          : (savedTotalBytes > 0 ? savedTotalBytes : 2500000UL);
 
@@ -752,7 +753,25 @@ void fetchCalendar() {
     gfx->fillRect(barX + 2, barY + 2, innerW, barH - 4, BLACK);
   }
 
-  while (http.connected() || stream->available()) {
+  auto feedByte = [&](uint8_t b) {
+    dlHash ^= b;
+    dlHash *= 1099511628211ULL;
+    if (tmpFile) tmpFile.write(b);
+    char c = (char)b;
+    if (c == '\n') {
+      processLine(lineBuf);
+      lineBuf = "";
+    } else if (c != '\r') {
+      if (lineBuf.length() < 250) lineBuf += c;
+    }
+  };
+
+  enum ChunkState { CHUNK_SIZE, CHUNK_DATA, CHUNK_TRAIL_CR, CHUNK_TRAIL_LF, CHUNK_DONE };
+  ChunkState cState = isChunked ? CHUNK_SIZE : CHUNK_DATA;
+  String chunkSizeHex;
+  size_t chunkRemaining = 0;
+
+  while ((http.connected() || stream->available()) && cState != CHUNK_DONE) {
     if (millis() - startDlMs > 60000) {
       Serial.println("Calendar download timed out at 60s.");
       break;
@@ -768,7 +787,6 @@ void fetchCalendar() {
     int n = stream->read(buf, toRead);
     if (n <= 0) continue;
     totalBytes += n;
-    if (tmpFile) tmpFile.write(buf, n);
 
     size_t kb = totalBytes / 1024;
     if (kb >= lastReportedKB + 16) {
@@ -778,7 +796,7 @@ void fetchCalendar() {
         int fillW = (int)((totalBytes * (uint64_t)innerW) / expectedBytes);
         if (fillW > innerW) fillW = innerW;
         int pct = (int)((totalBytes * 100ULL) / expectedBytes);
-        if (pct > 99) pct = 99; // Save 100% for actual completion
+        if (pct > 99) pct = 99;
 
         gfx->fillRect(barX + 2, barY + 2, fillW, barH - 4, 0x1A9F);
         gfx->setTextColor(0x07FF, BLACK);
@@ -788,15 +806,30 @@ void fetchCalendar() {
                     (unsigned)kb, (unsigned)(expectedBytes / 1024), pct);
       }
     }
-    for (int i = 0; i < n; i++) {
-      dlHash ^= buf[i];
-      dlHash *= 1099511628211ULL;
-      char c = (char)buf[i];
-      if (c == '\n') {
-        processLine(lineBuf);
-        lineBuf = "";
-      } else if (c != '\r') {
-        if (lineBuf.length() < 250) lineBuf += c;
+    if (!isChunked) {
+      for (int i = 0; i < n; i++) feedByte(buf[i]);
+    } else {
+      for (int i = 0; i < n && cState != CHUNK_DONE; i++) {
+        uint8_t b = buf[i];
+        if (cState == CHUNK_SIZE) {
+          if (b == '\n') {
+            chunkSizeHex.trim();
+            int semi = chunkSizeHex.indexOf(';');
+            if (semi >= 0) chunkSizeHex = chunkSizeHex.substring(0, semi);
+            chunkRemaining = (size_t)strtoul(chunkSizeHex.c_str(), nullptr, 16);
+            chunkSizeHex = "";
+            cState = (chunkRemaining == 0) ? CHUNK_DONE : CHUNK_DATA;
+          } else if (b != '\r') {
+            if (chunkSizeHex.length() < 16) chunkSizeHex += (char)b;
+          }
+        } else if (cState == CHUNK_DATA) {
+          feedByte(b);
+          if (--chunkRemaining == 0) cState = CHUNK_TRAIL_CR;
+        } else if (cState == CHUNK_TRAIL_CR) {
+          cState = (b == '\n') ? CHUNK_SIZE : CHUNK_TRAIL_LF;
+        } else if (cState == CHUNK_TRAIL_LF) {
+          cState = CHUNK_SIZE;
+        }
       }
     }
     yield();
